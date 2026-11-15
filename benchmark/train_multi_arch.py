@@ -184,6 +184,16 @@ def train_one(a, seed, df, classes, run_dir):
                n_test=len(te), holdout_source=a.holdout_source, classes=classes,
                split_file=str(a.manifest))
 
+    if a.holdout_source:      # classes absent from training cannot be predicted: report them separately
+        from sklearn.metrics import accuracy_score, f1_score
+        shared = sorted(set(tr["label_idx"]))
+        mk = np.isin(y, shared)
+        res["shared_class"] = {
+            "n_test": int(mk.sum()), "n_test_excluded_unseen_classes": int((~mk).sum()),
+            "unseen_classes": [classes[i] for i in sorted(set(te["label_idx"]) - set(shared))],
+            "accuracy": float(accuracy_score(y[mk], p[mk])),
+            "macro_f1": float(f1_score(y[mk], p[mk], average="macro", labels=shared, zero_division=0))}
+
     # per-source breakdown on the test set (if a source column exists)
     if a.source_col and a.source_col in df.columns:
         te_src = te[a.source_col].astype(str).values
@@ -208,11 +218,15 @@ def aggregate(out):
         rows.append(dict(arch=r["arch"], holdout=r.get("holdout_source") or "-", seed=r["seed"],
                          accuracy=r["accuracy"], balanced_accuracy=r["balanced_accuracy"],
                          macro_f1=r["macro_f1"], best_epoch=r["best_epoch"],
-                         converged_before_max=r["converged_before_max"]))
+                         converged_before_max=r["converged_before_max"],
+                         shared_acc=r.get("shared_class", {}).get("accuracy"),
+                         shared_macro_f1=r.get("shared_class", {}).get("macro_f1")))
     d = pd.DataFrame(rows)
     assert len(d), f"no metrics.json under {out}"
     g = d.groupby(["arch", "holdout"])
-    summ = g[["accuracy", "balanced_accuracy", "macro_f1"]].agg(["mean", "std"]).round(4)
+    cols = ["accuracy", "balanced_accuracy", "macro_f1"] + (
+        ["shared_acc", "shared_macro_f1"] if d["shared_acc"].notna().any() else [])
+    summ = g[cols].agg(["mean", "std"]).round(4)
     summ["n_seeds"] = g.size()
     d.to_csv(Path(out) / "all_runs.csv", index=False)
     summ.to_csv(Path(out) / "summary_mean_std.csv")
@@ -257,6 +271,14 @@ def main():
         assert is_h.any(), f"source {a.holdout_source!r} not found"
         df.loc[is_h, "_split"] = "test"
         df.loc[~is_h & (df["_split"] == "test"), "_split"] = "train"   # keep all non-held-out data
+        if "group_id" in df.columns:      # cross-source near-duplicates would leak into the LOSO test
+            leaked = ~is_h & df["group_id"].isin(set(df.loc[is_h, "group_id"]))
+            print(f"LOSO: removing {int(leaked.sum())} train/val images that are near-duplicates "
+                  f"of held-out images (shared group_id)")
+            df = df[~leaked].copy()
+            is_h = df[a.source_col].astype(str) == a.holdout_source
+        else:
+            print("WARNING: no group_id column -> cross-source near-duplicates are NOT removed")
         tag = f"{a.arch}/loso_{a.holdout_source}"
         missing = set(df.loc[is_h, a.class_col]) - set(df.loc[~is_h, a.class_col])
         if missing:
